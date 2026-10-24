@@ -2,6 +2,7 @@ import contextlib
 import datetime as dt
 import http.client
 import io
+import itertools
 import json
 import os
 import re
@@ -1817,12 +1818,15 @@ class QuickTests(Base):
 
     def test_a_time_limit_skips_the_searches_not_yet_started(self):
         self.seed()
+        clock = itertools.count()        # a second per read: Windows' coarse clock can read no time passed at all
+        self.addCleanup(setattr, discover.time, "monotonic", discover.time.monotonic)
+        discover.time.monotonic = lambda: float(next(clock))
         q = {"project": "quick", "id": "q", "ask": "x", "entities": ["xiaohongshu"]}
-        scan = discover.Scan(None, client(self.api), q, progress=False).run("EP", seconds=1e-9)
+        scan = discover.Scan(None, client(self.api), q, progress=False).run("EP", seconds=0.5)
         self.assertTrue(scan["searches"])
         self.assertTrue(all(s.get("error") == "skipped: time" for s in scan["searches"]))
         self.assertEqual(self.api.calls, [])
-        code, out, _ = self.quick("read a feed", "-e", "xiaohongshu|小红书", "--seconds", "0.000000001", "--quiet")
+        code, out, _ = self.quick("read a feed", "-e", "xiaohongshu|小红书", "--seconds", "0.5", "--quiet")
         self.assertEqual(code, 0)
         self.assertIn("time limit:", out)
 
