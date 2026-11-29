@@ -40,8 +40,12 @@ The directions from `github-scout-plan`. Without directions, run that stage firs
 ## With the command line
 
 ```bash
-github-scout scan <project>/<question>                  # about 140 searches, 5 to 15 minutes
+github-scout scan <project>/<question>                  # about 140 searches, 10 to 20 minutes
 ```
+
+- Searches run at most 15 a minute for the GitHub account. If GitHub's rate limit stops the scan
+  (exit code 3, a `stopped:` line), the searches that ran are saved: run `scan` again after the
+  reset it names. Do not make up for it with `gh search` or by opening github.com pages.
 
 - **What `scan` searches, all merged into one ranked table:**
   - every entity and mechanism, alone and in pairs; a word that matches over 1,000 repos is

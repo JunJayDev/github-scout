@@ -20,7 +20,7 @@ The main agent does not run the commands or read this file. It hands the need to
 web search (Claude Code's Agent tool, a Codex subagent, or a background session) and keeps only
 the answer. Run it on Sonnet by default (Claude Code: the Agent tool with `model: "sonnet"`): the
 work is many rounds of searching and reading, and Sonnet judges a repo by what it does, not by
-the words it matches. In Codex, the subagent runs on `gpt-6.1-sol` by default.
+the words it matches. In Codex, the subagent runs on `gpt-6.2-sol` by default.
 
 While the lookup runs, the main agent goes on with work that does not depend on it, but does not
 build the thing in question: a lookup that comes back after the build is wasted.
@@ -34,7 +34,7 @@ passes, the project and what it has, the form, any names the user gave, and the 
    this need; if it already uses or is wiring in a candidate, start from that one. Then, before
    any search, list the established tools, libraries, models and datasets you know for the need.
    Mark them "from memory" until step 5 checks them. Keyword searches miss many of these.
-2. **Start the GitHub sweep.** It takes two to six minutes; run it in the background if your
+2. **Start the GitHub sweep.** It takes two to four minutes; run it in the background if your
    tools allow, and do step 3 meanwhile:
    `github-scout quick "<need>" -e … -m … -p … --form …`
    - `-e` names of things (platforms, formats, products), synonyms after `|`:
@@ -46,6 +46,10 @@ passes, the project and what it has, the form, any names the user gave, and the 
      registry, `cli` and `library` npm.
    - Three to six word groups, each in English and Chinese, in the words projects use about
      themselves, not translations.
+   - If GitHub's rate limit stops it (exit code 3, a `stopped:` line), keep the rows it printed
+     and go on with step 3. Do not run it again, and do not make up for it with `gh search`,
+     `gh api` loops or by opening github.com pages: they count against the same account. Run
+     `look` only after the reset the line names.
 3. **Ask people, not GitHub.** Search the web in English and Chinese for what people use and
    recommend: `best <thing> for <need>`, `<need> open source`, `<known name> alternative`, and
    the same in Chinese; Reddit, Hacker News, X (x-scout when available), V2EX, 知乎, 掘金, 少数派.
@@ -96,16 +100,20 @@ passes, the project and what it has, the form, any names the user gave, and the 
 
 ## Cost and limits
 
-- The sweep runs the lenses E, P, M, Q, T and H (names, pairs, mechanisms, problems, topics, and
-  the rising list) plus one for the form: 20 to 100 searches. GitHub allows about 30 a minute.
-  `--budget N` caps the GitHub API calls (default 150; the skills.sh, npm and MCP registry
-  searches do not stop at it), `--seconds N` the time it stops starting searches (default 300;
-  it can end 20 to 40 seconds later; a slow host skips its searches instead of stretching the
-  sweep), `--lenses` picks the lenses yourself.
-- It leaves out code search (SKILL.md files), which GitHub limits to 10 a minute. Add it with
-  `--lenses EPMQTHK` when you are looking for skills.
-- Several agents on one token share the budget through a cache file in `~/.cache/github-scout`,
-  so parallel lookups slow down instead of failing.
+- The sweep plans the lenses E, P, M, Q, T and H (names, pairs, mechanisms, problems, topics, and
+  the rising list) plus one for the form: 20 to 100 searches, of which the default budget runs
+  about 35, topics last. `--budget N` caps the GitHub API calls (default 40; the skills.sh, npm
+  and MCP registry searches do not stop at it), `--seconds N` the time it stops starting searches
+  (default 300; a slow host skips its searches instead of stretching the sweep), `--lenses`
+  picks the lenses yourself.
+- Searches run at most 15 a minute for the GitHub account, half of GitHub's limit of 30. GitHub
+  sends its count with every reply, so the cap holds across every machine, agent and tool on the
+  token; on one machine searches are 4 seconds apart. `GITHUB_SCOUT_SEARCHES_PER_MINUTE` lowers
+  the cap, never raises it.
+- The first rate-limit answer stops the sweep: no retry, no next search.
+- It leaves out code search (SKILL.md files), which GitHub limits to 10 a minute (the sweep uses
+  5). Add it with `--lenses EPMQTHK` when you are looking for skills.
+- It needs a GitHub token and does not start without one: GitHub would limit it by IP address.
 - It records nothing. `--keep DIR` saves the scan in a new registry when you want to continue
   with `scan`, `pick` and `brief`.
 

@@ -1,8 +1,12 @@
 """GitHub (and npm) access with the standard library only.
 
 Auth: GITHUB_TOKEN or GH_TOKEN, else `gh auth token` when the GitHub CLI is
-installed and logged in, else anonymous (search code needs a token).
-Search endpoints are throttled to stay under GitHub's per-minute limits.
+installed and logged in. The command line does not call GitHub without a token.
+
+Searches stay at half of GitHub's per-minute limit or less, counted for the
+account: GitHub's own count comes back with every reply, so several machines
+and tools on one token keep under the cap together. The first rate-limit answer
+stops the command: no retry, no next search.
 """
 
 from __future__ import annotations
@@ -31,15 +35,45 @@ NPM_DOWNLOADS = os.environ.get("GITHUB_SCOUT_NPM_DOWNLOADS_API") or "https://api
 UA = f"github-scout/{__version__}"
 PROBE_TIMEOUT = 5   # seconds a live site gets to answer `look`; one try, no retries
 
-# Seconds between calls; GitHub allows 30 search/min and 10 code-search/min with a token.
-SEARCH_GAP = 2.2
-CODE_GAP = 6.5
+# Searches a minute for the account: never more than this, nor more than half of GitHub's own limit (30 for
+# repository search with a token, 10 for code search). GITHUB_SCOUT_SEARCHES_PER_MINUTE can lower it, not raise it.
+SEARCHES_PER_MINUTE = 15
+DEFAULT_LIMIT = {"search": 30, "code_search": 10}   # until GitHub says otherwise
+QUOTA_FRESH = 10    # seconds a count read from a reply is trusted; older, or near the cap, GET /rate_limit reads it again
+QUOTA_WAITS = 3     # minutes a search waits for the account's count to drop before the command stops
 
 
 class GitHubError(RuntimeError):
     def __init__(self, status: int, message: str):
         super().__init__(f"HTTP {status}: {message}")
         self.status = status
+
+
+class RateLimited(RuntimeError):
+    """GitHub answered 403 or 429 for a rate limit, or other tools keep the account's search quota used up. Every
+    command stops here: no retry and no next search. Not a GitHubError, so the handlers that skip one failed call
+    let it through."""
+
+    def __init__(self, status: int, message: str, wait: float | None = None):
+        when = f"; GitHub's count resets in about {wait:.0f}s" if wait else ""
+        super().__init__(f"GitHub rate limit (HTTP {status}): {message.rstrip('. ')}{when}. Stopped here: do not retry "
+                         "it now, and do not make up for it with other GitHub calls")
+        self.status = status
+        self.wait = wait
+
+
+def searches_per_minute() -> int:
+    """The cap on searches a minute: SEARCHES_PER_MINUTE, or fewer when GITHUB_SCOUT_SEARCHES_PER_MINUTE says so."""
+    try:
+        n = int(os.environ.get("GITHUB_SCOUT_SEARCHES_PER_MINUTE") or SEARCHES_PER_MINUTE)
+    except ValueError:
+        n = SEARCHES_PER_MINUTE
+    return max(1, min(n, SEARCHES_PER_MINUTE))
+
+
+def search_cap(limit: int) -> int:
+    """How many of GitHub's `limit` searches a minute this tool uses: half of them, and at most the cap."""
+    return max(1, min(searches_per_minute(), limit // 2))
 
 
 def _token() -> str | None:
@@ -58,16 +92,23 @@ def _token() -> str | None:
 
 
 class Client:
-    """Thin REST/GraphQL client. `transport` can be swapped in tests."""
+    """Thin REST/GraphQL client. `transport` can be swapped in tests; searches are paced only on the real network
+    unless `pace` says otherwise, and `sleep` and `clock` (wall-clock seconds) stand in for time in tests."""
 
-    def __init__(self, token: str | None = None, transport=None, verbose: bool = True, stamp_dir: Path | None = None):
+    def __init__(self, token: str | None = None, transport=None, verbose: bool = True, stamp_dir: Path | None = None,
+                 pace: bool | None = None, sleep=None, clock=None):
         self.token = token if token is not None else _token()
         self.transport = transport or self._urlopen
         self.verbose = verbose
         self.stamp_dir = stamp_dir
+        self.pace = self.transport == self._urlopen if pace is None else pace
+        self.sleep = sleep or time.sleep
+        self.clock = clock or time.time
         self.calls = 0           # every request, to any host
-        self.github_calls = 0    # those to api.github.com: the budget of a scan counts these only
-        self._last = {"search": 0.0, "code": 0.0}
+        self.github_calls = 0    # those to api.github.com, but GET /rate_limit: the budget of a scan counts these only
+        self._last = {"search": 0.0, "code_search": 0.0}
+        self._quota: dict[str, dict] = {}    # "search" / "code_search": used, limit, reset (epoch s), at (when read)
+        self._no_quota = False               # the server has no /rate_limit: space the calls only
 
     # -- transport -------------------------------------------------------
     def _urlopen(self, method: str, url: str, headers: dict, body: bytes | None):
@@ -95,24 +136,23 @@ class Client:
         data = json.dumps(body).encode() if body is not None else None
         if data is not None:
             h["Content-Type"] = "application/json"
+        github = url.startswith(API)
         for attempt in range(retries + 1):
             self.calls += 1
-            if url.startswith(API):
+            if github and url != f"{API}/rate_limit":
                 self.github_calls += 1
             try:
                 status, rh, raw = self.transport(method, url, h, data)
             except http.client.HTTPException as exc:      # a reply cut short (IncompleteRead) or garbled
                 raise ConnectionError(f"bad reply from {urllib.parse.urlsplit(url).netloc}: {exc!r}") from None
-            if status in (403, 429) and attempt < retries:
-                wait = _retry_wait(rh, status)
-                if wait is None and b"secondary rate limit" in raw.lower():
-                    wait = 60.0
-                if wait is not None and wait <= 90:
-                    self._log(f"rate limited; waiting {wait:.0f}s")
-                    time.sleep(wait)
-                    continue
+            if github:
+                self._note_quota(rh)
+            if status in (403, 429) and _rate_limited(rh, raw, status):
+                if github:
+                    raise RateLimited(status, _message(raw), _reset_in(rh, self.clock()))
+                raise GitHubError(status, _message(raw))      # another host's limit: its search fails, never retried
             if status >= 500 and attempt < retries:
-                time.sleep(2 * (attempt + 1))
+                self.sleep(2 * (attempt + 1))
                 continue
             if status >= 400:
                 raise GitHubError(status, _message(raw))
@@ -137,19 +177,51 @@ class Client:
                 return None
             raise
 
-    def _throttle(self, kind: str):
-        """Space search calls. With a stamp file, several processes on one token share the budget."""
-        if self.transport != self._urlopen:
+    # -- pacing searches ---------------------------------------------------
+    def _pace(self, kind: str):
+        """Before a search (`kind` "search" or "code_search"): space this machine's searches evenly, then wait while
+        the account has used its share of this minute. GitHub counts every call made with the token, from any machine
+        or tool, and sends the count back with each reply: machines that share a token keep under the cap together
+        without talking to each other."""
+        if not self.pace:
             return
-        gap = CODE_GAP if kind == "code" else SEARCH_GAP
+        self._space(kind)
+        fresh = False
+        for waited in range(QUOTA_WAITS + 1):
+            q = self._quota.get(kind)
+            now = self.clock()
+            near = q is not None and q["used"] >= search_cap(q["limit"]) - 2
+            if not fresh and (q is None or now - q["at"] > QUOTA_FRESH or near):
+                q, fresh, now = self._read_quota(kind), True, self.clock()
+            if q is None or now >= q["reset"]:
+                return                               # no count to go by, or a new minute
+            cap = search_cap(q["limit"])
+            if q["used"] < cap:
+                q["used"] += 1                       # this search; its reply brings GitHub's own count
+                return
+            if waited == QUOTA_WAITS:
+                break
+            wait = q["reset"] - now + 1
+            self._log(f"GitHub search quota: {q['used']} used this minute on this account, this tool's share is {cap}; "
+                      f"waiting {wait:.0f}s")
+            self.sleep(min(wait, 61))
+            self._quota.pop(kind, None)
+            fresh = False
+        raise RateLimited(429, f"other tools kept this account at its {kind.replace('_', ' ')} share for "
+                               f"{QUOTA_WAITS} minutes")
+
+    def _space(self, kind: str):
+        """Space this machine's searches evenly over the minute. With a stamp file, processes on one machine take
+        turns; machines that share a token are kept apart by GitHub's count in `_pace`."""
+        gap = 60.0 / search_cap(DEFAULT_LIMIT[kind])
         if self.stamp_dir is None:
-            wait = self._last[kind] + gap - time.monotonic()
+            wait = self._last[kind] + gap - self.clock()
             if wait > 0:
-                time.sleep(wait)
-            self._last[kind] = time.monotonic()
+                self.sleep(wait)
+            self._last[kind] = self.clock()
             return
         self.stamp_dir.mkdir(parents=True, exist_ok=True)
-        path = self.stamp_dir / f".throttle-{kind}"
+        path = self.stamp_dir / f".throttle-{'code' if kind == 'code_search' else kind}"
         with open(path, "a+", encoding="utf-8") as f:
             _lock(f)
             try:
@@ -158,22 +230,56 @@ class Client:
                     last = float(f.read().strip() or 0)
                 except ValueError:
                     last = 0.0
-                wait = last + gap - time.time()
+                wait = last + gap - self.clock()
                 if wait > 0:
-                    time.sleep(min(wait, gap * 4))
+                    self.sleep(min(wait, gap * 4))
                 f.seek(0)
                 f.truncate()
-                f.write(str(time.time()))
+                f.write(str(self.clock()))
                 f.flush()
             finally:
                 _unlock(f)
+
+    def _note_quota(self, headers: dict):
+        """Keep the account's search count from a reply's X-RateLimit-* headers."""
+        low = {k.lower(): v for k, v in (headers or {}).items()}
+        kind = low.get("x-ratelimit-resource")
+        if kind not in DEFAULT_LIMIT:
+            return
+        try:
+            self._quota[kind] = {"used": int(low["x-ratelimit-used"]), "limit": int(low["x-ratelimit-limit"]),
+                                 "reset": float(low["x-ratelimit-reset"]), "at": self.clock()}
+        except (KeyError, ValueError):
+            pass
+
+    def _read_quota(self, kind: str) -> dict | None:
+        """The account's search counts from GET /rate_limit, which GitHub does not count against the limit."""
+        if self._no_quota:
+            return None
+        try:
+            status, _, raw = self.request("GET", f"{API}/rate_limit", retries=0)
+            data = _json(status, raw) or {}
+        except (GitHubError, OSError):
+            data = {}
+        now = self.clock()
+        for name in DEFAULT_LIMIT:
+            r = (data.get("resources") or {}).get(name) if isinstance(data, dict) else None
+            try:
+                self._quota[name] = {"used": int(r["used"]), "limit": int(r["limit"]), "reset": float(r["reset"]),
+                                     "at": now}
+            except (KeyError, TypeError, ValueError):
+                pass
+        if kind not in self._quota:
+            self._no_quota = True                    # e.g. a proxy without the endpoint: space the searches only
+            return None
+        return self._quota[kind]
 
     def search_repos(self, q: str, sort: str = "stars", per_page: int = 30) -> list[dict]:
         return self.search_repos_total(q, sort, per_page)[0]
 
     def search_repos_total(self, q: str, sort: str = "stars", per_page: int = 30) -> tuple[list[dict], int]:
         """One page of a repository search and how many repos match in all. sort="" is GitHub's best match."""
-        self._throttle("search")
+        self._pace("search")
         params = {"q": q, "per_page": per_page}
         if sort:
             params.update(sort=sort, order="desc")
@@ -184,7 +290,7 @@ class Client:
     def search_code(self, q: str, per_page: int = 30) -> list[str]:
         if not self.token:
             raise GitHubError(401, "code search needs a token (GITHUB_TOKEN or `gh auth login`)")
-        self._throttle("code")
+        self._pace("code_search")
         items = (self.get("search/code", {"q": q, "per_page": per_page}) or {}).get("items", [])
         return sorted({i["repository"]["full_name"] for i in items if i.get("repository")})
 
@@ -399,20 +505,25 @@ def _unlock(f):
         pass
 
 
-def _retry_wait(headers: dict, status: int) -> float | None:
-    """Seconds to wait before retrying a 403/429, or None when it is not a rate limit."""
-    low = {k.lower(): v for k, v in headers.items()}
-    if "retry-after" in low:
-        try:
-            return float(low["retry-after"]) + 1
-        except ValueError:
-            return None
-    if low.get("x-ratelimit-remaining") == "0" and "x-ratelimit-reset" in low:
-        try:
-            return max(1.0, float(low["x-ratelimit-reset"]) - time.time() + 1)
-        except ValueError:
-            return None
-    return 30.0 if status == 429 else None
+def _rate_limited(headers: dict, raw: bytes, status: int) -> bool:
+    """Whether a 403 or 429 is a rate limit (primary or secondary) rather than, say, a blocked repository."""
+    low = {k.lower(): v for k, v in (headers or {}).items()}
+    body = (raw or b"").lower()
+    return (status == 429 or "retry-after" in low or low.get("x-ratelimit-remaining") == "0"
+            or b"rate limit" in body or b"abuse" in body)
+
+
+def _reset_in(headers: dict, now: float) -> float | None:
+    """Seconds until GitHub's count resets, from Retry-After or X-RateLimit-Reset; None when the reply does not say."""
+    low = {k.lower(): v for k, v in (headers or {}).items()}
+    try:
+        if "retry-after" in low:
+            return float(low["retry-after"])
+        if low.get("x-ratelimit-remaining") == "0" and "x-ratelimit-reset" in low:
+            return max(1.0, float(low["x-ratelimit-reset"]) - now)
+    except ValueError:
+        pass
+    return None
 
 
 def _json(status: int, raw: bytes):

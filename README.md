@@ -138,7 +138,7 @@ Run `github-scout site` to build a single static page (`site/index.html`) for br
 
 ## Costs and limits
 
-- **API calls and token footprint:** Searches consume GitHub API calls rather than LLM tokens. A full search takes 5 to 15 minutes within GitHub's free rate limits. The ranked candidate table read by the agent is about 2,000 tokens, and one repository inspection (`look`) is about 1,300 tokens.
+- **API calls and token footprint:** Searches consume GitHub API calls rather than LLM tokens. A full search takes 10 to 20 minutes: searches run at most 15 a minute for your GitHub account, half of GitHub's free limit, and the first rate-limit answer stops the command. The ranked candidate table read by the agent is about 2,000 tokens, and one repository inspection (`look`) is about 1,300 tokens.
 - **Source coverage:** Automated scans cover public GitHub, npm, skills.sh, the official MCP registry, and links added with `scan --add`. GitLab, Codeberg, and closed-source products require the web search pass described in `github-scout-search`.
 - **Completeness:** A clean scan proves nothing was missed only across the sources and queries it checked, which are recorded in the scan log.
 

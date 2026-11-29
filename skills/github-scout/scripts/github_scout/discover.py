@@ -82,7 +82,7 @@ import re
 import sys
 import time
 
-from .github import Client, GitHubError, github_slug
+from .github import Client, GitHubError, RateLimited, github_slug
 from .store import (
     HAN, MIN_STARS, Store, StoreError, as_list, groups, lang_of, min_stars, now_stamp, question_langs, stars_of, today,
 )
@@ -494,6 +494,7 @@ class Scan:
         self.log: list[dict] = []
         self.totals: dict[str, int] = {}  # query -> repos it matches in all
         self.broad: list[dict] = []        # log entries of broad searches, to read again in best-match order
+        self.stopped = ""                  # why GitHub stopped the scan (a rate limit); the searches left were not run
 
     def _add(self, raw: dict, lens: str):
         c = compact(raw)
@@ -529,13 +530,15 @@ class Scan:
             seconds: float = 0) -> dict:
         """Run the planned searches. With a small budget `order` (lens letters) says which run first: the budget
         ends the scan, so the lenses left out of `order` go last, in plan order. `seconds` > 0 stops starting
-        searches after that long (a slow host must not stretch a quick lookup); the rest are logged as skipped."""
+        searches after that long (a slow host must not stretch a quick lookup); the rest are logged as skipped.
+        The first rate-limit answer from GitHub ends the scan: the searches left are logged as skipped and
+        `self.stopped` says why."""
         start, began = self.client.github_calls, time.monotonic()
         planned = plan(self.q, lenses)
         if order:
             planned.sort(key=lambda s: order.index(s["lens"]) if s["lens"] in order else len(order))
         tick = PROGRESS_EVERY
-        down: set[str] = set()
+        down: dict[str, str] = {}      # registry lens -> why it is not asked again
 
         def progress(done: int) -> None:
             """Every PROGRESS_EVERY calls, one line on stderr: a scan takes minutes. The time left is a rough guess."""
@@ -552,6 +555,9 @@ class Scan:
         for done, s in enumerate(planned, 1):
             entry = dict(s)
             self.log.append(entry)
+            if self.stopped:
+                entry.update(hits=None, error="skipped: GitHub rate limit")
+                continue
             if self.client.github_calls - start >= budget and s["lens"] not in REGISTRY_LENSES:
                 entry.update(hits=None, error="skipped: budget")
                 continue
@@ -559,26 +565,35 @@ class Scan:
                 entry.update(hits=None, error="skipped: time")
                 continue
             if s["lens"] in down:
-                entry.update(hits=None, error="skipped: host not answering")
+                entry.update(hits=None, error=f"skipped: {down[s['lens']]}")
                 continue
             try:
                 entry["hits"] = self._one(entry, per_query)
+            except RateLimited as exc:
+                entry.update(hits=None, error=f"stopped: GitHub rate limit (HTTP {exc.status})")
+                self.stopped = str(exc)
             except GitHubError as exc:
                 entry.update(hits=None, error=str(exc))
+                if exc.status == 429 and s["lens"] in REGISTRY_LENSES:
+                    down[s["lens"]] = "host rate limited"     # asked again only in a later run
             except OSError as exc:
                 entry.update(hits=None, error=f"network: {exc}")
                 if s["lens"] in REGISTRY_LENSES:
-                    down.add(s["lens"])      # a registry that does not answer once is not asked again: each try waits 60 s
+                    down[s["lens"]] = "host not answering"   # not asked again: each try waits 60 s
             if self.client.verbose:
                 total = f" of {entry['total']}" if entry.get("total") is not None else ""
                 print(f"  {s['lens']} {s['query'][:70]} -> {entry.get('hits')}{total}", file=sys.stderr)
             progress(done)
         best = sorted(self.broad, key=lambda e: (BEST_ORDER.index(e["lens"]), e["total"]))[:BEST_MAX]
         for done, entry in enumerate(best, len(planned) + 1):
-            if self.client.github_calls - start >= budget:
+            if self.stopped or self.client.github_calls - start >= budget:
                 break
             try:
                 more, _ = self.client.search_repos_total(entry["query"], sort="", per_page=BEST_PAGE)
+            except RateLimited as exc:
+                entry["best_error"] = f"stopped: GitHub rate limit (HTTP {exc.status})"
+                self.stopped = str(exc)
+                break
             except (GitHubError, OSError) as exc:
                 entry["best_error"] = str(exc)
                 continue

@@ -43,7 +43,7 @@ lines what exists today.
 
 Before you build a tool, skill, workflow or component, or pick between tools, hand a lookup to a
 subagent with web search, on Sonnet by default (Claude Code: the Agent tool with
-`model: "sonnet"`; Codex: `gpt-6.1-sol`). It asks the web and the registries what people use,
+`model: "sonnet"`; Codex: `gpt-6.2-sol`). It asks the web and the registries what people use,
 sweeps GitHub for new repos with `github-scout quick`, checks the few that fit and answers with a
 verdict in about fifteen lines. The main agent does not run the commands or read the steps; it
 sends this brief, keeps working on what does not depend on the answer, and builds the thing only
@@ -137,6 +137,12 @@ skills sit next to this folder and use the same command.
   api.github.com, codeload.github.com, skills.sh, registry.npmjs.org, api.npmjs.org and
   registry.modelcontextprotocol.io. `look` also sends one short request, without the token, to a
   repo's homepage and the demo links in its README, to see whether they answer.
+- Searches run at most 15 a minute for the whole GitHub account (half of GitHub's limit), however
+  many machines and agents share the token: GitHub's own count comes back with every reply.
+  `GITHUB_SCOUT_SEARCHES_PER_MINUTE` lowers the cap. The first rate-limit answer stops the
+  command with exit code 3 and keeps what it found. Do not retry it or make up for it with other
+  GitHub calls (`gh search`, github.com pages); wait for the reset it names. Without a token the
+  commands that call GitHub do not start.
 - The registry (questions, cards for each repo, a ledger of verdicts) is created by the first
   `ask` in `~/.github-scout`. Set `GITHUB_SCOUT_STORE` or pass `--store DIR` to keep it elsewhere,
   for example inside a team repository.
