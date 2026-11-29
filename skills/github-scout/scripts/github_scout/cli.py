@@ -22,7 +22,7 @@ from .discover import (
 )
 from .discover import HIDE as HIDE_MONTHS
 from .examine import bump, diff, digest, fetch, outdated, peek, render_outdated, render_peek
-from .github import Client, GitHubError, github_slug
+from .github import Client, GitHubError, RateLimited, github_slug
 from .handoff import VERDICT_OF_TAKE, brief, parse_directions, parse_report, parse_search_log, read_source, report_goal, words_from_log
 from .registry import (
     add_results, add_watch, adoption_text, find, live_adoption, new_card, new_project, new_question, put_idea, put_trial,
@@ -53,9 +53,25 @@ def _store(args, create_lang: str | None = None) -> Store:
     return Store(locate(args.store, create_lang))
 
 
+NO_TOKEN = ("this command calls GitHub and needs a token: set GITHUB_TOKEN or run `gh auth login`. Without one "
+            "GitHub limits calls by IP address (60 an hour, 10 searches a minute), and a scan would run into it")
+STOPPED = 3     # exit code: GitHub's rate limit stopped the command; what ran before is kept and printed
+
+
 def make_client(args, store: Store | None = None) -> Client:
     stamp = getattr(args, "stamp_dir", None) or ((store.root / "cache") if store else None)
-    return Client(verbose=not args.quiet, stamp_dir=stamp)
+    client = Client(verbose=not args.quiet, stamp_dir=stamp)
+    if not client.token:
+        raise StoreError(NO_TOKEN)
+    return client
+
+
+def _stopped_lines(why: str, searches: list[dict]) -> list[str]:
+    """What an agent reads when GitHub stopped a scan: how far it got, and not to work around it."""
+    ran = sum(1 for s in searches if s.get("hits") is not None)
+    return [f"stopped: {why}",
+            f"  {ran} of {len(searches)} searches ran; the table holds what they found. Go on without more GitHub "
+            "calls (web search, names you know); run it again after the reset, not with gh search or github.com pages"]
 
 
 def _slug(text: str) -> str:
@@ -300,6 +316,7 @@ def cmd_scan(args):
             print(f"{r['lens']} {LENS_NAMES[r['lens']]:<12} {r['query']}")
         print("\n".join(gaps + [f"{len(rows)} searches. Run them: github-scout scan {ref}"]))
         return
+    stopped = ""
     if not args.show:
         if gaps and not (args.add or args.expand):
             print("\n".join(gaps), file=sys.stderr)
@@ -324,6 +341,7 @@ def cmd_scan(args):
             store.save_question(doc)
         path = store.save_scan(scan)
         print(f"saved {path.relative_to(store.root).as_posix()} · {client.calls} API calls", file=sys.stderr)
+        stopped = sc.stopped
     table = merged(store, q["project"], q["id"])
     if (args.add or args.expand) and not args.show and not args.json:
         rows, rise = visible(table), rising(table)
@@ -344,12 +362,17 @@ def cmd_scan(args):
         return
     if not args.json:
         _remember_table(store, table, visible(table, args.all), rising(table, args.all), args.all)
+    stop = "\n".join(_stopped_lines(stopped, scan["searches"])) + "\n" if stopped else ""
     _out(args, render(table, args.top, args.all)
-         + f"\nnext: github-scout pick {ref} <#>... --rest \"<why the rest do not help>\" "
+         + f"\n{stop}next: github-scout pick {ref} <#>... --rest \"<why the rest do not help>\" "
            f"(numbers refer to this table)", table)
+    if stopped:
+        print(f"github-scout: {stopped}", file=sys.stderr)
+        return STOPPED
 
 
 QUICK_LENSES = "EPMQTH"                     # entities, pairs, mechanisms, problems, topics, rising: about 25 to 70 searches
+                                            # planned; the default budget runs about 35 of them, topics last
 QUICK_FORM_LENSES = {"skill": "S", "mcp": "D", "cli": "N", "library": "N"}   # the lens a question's form adds
 QUICK_ORDER = "SDNHEPMQ"        # a small budget or a time limit ends the scan. The form's registries go first: they are
                                 # other hosts, answer in a second, and a dead one is asked once (20 s). Then the rising
@@ -386,11 +409,7 @@ def cmd_quick(args):
     lenses = quick_lenses(vocab["forms"], args.lenses)
     args.quiet = not args.verbose                             # each search prints only with --verbose
     args.stamp_dir = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "github-scout"   # agents running
-    client = make_client(args)                                                                            # at once share one budget
-    if not client.token and "K" in lenses:
-        lenses = lenses.replace("K", "")
-        if not quiet_warnings:
-            print("warn  no GitHub token: SKILL.md code search skipped (GITHUB_TOKEN or `gh auth login`)", file=sys.stderr)
+    client = make_client(args)                                                                            # at once take turns
     keep = Path(args.keep).expanduser() if args.keep else None
     if keep:
         store = Store.init(keep, "quick")
@@ -402,12 +421,14 @@ def cmd_quick(args):
     doc.data.update({k: v for k, v in vocab.items() if v})
     store.save_question(doc)
     began = time.monotonic()
-    scan = Scan(store, client, doc.data, progress=False).run(lenses, args.budget, args.per_query, QUICK_ORDER, args.seconds)
+    sc = Scan(store, client, doc.data, progress=False)
+    scan = sc.run(lenses, args.budget, args.per_query, QUICK_ORDER, args.seconds)
     store.save_scan(scan)
     table = annotate(store, rescore(scan, doc.data))
     seconds = time.monotonic() - began
     rows, rise = visible(table), rising(table)
-    errors = [f"{s['lens']} {s['query'][:50]}: {s['error'][:70]}" for s in table["searches"] if s.get("error")]
+    errors = [f"{s['lens']} {s['query'][:50]}: {s['error'][:70]}" for s in table["searches"]
+              if s.get("error") and s["error"] not in ("skipped: budget", "skipped: time")]
     limit = min_stars()
     cands = table["candidates"]
     low = sum(1 for c in cands if is_low(c, limit) and is_open(c) and not is_stale(c) and not excluded(c))
@@ -419,9 +440,10 @@ def cmd_quick(args):
                           "github_calls": client.github_calls, "seconds": round(seconds),
                           "rows": [{k: c.get(k) for k in pick} for c in rows[:args.top]],
                           "rising": [{k: c.get(k) for k in pick} for c in rise[:args.rising]],
-                          "hidden": {"under_stars": low, "stale": stale, "lures_or_farmed": bad}, "errors": errors},
+                          "hidden": {"under_stars": low, "stale": stale, "lures_or_farmed": bad}, "errors": errors,
+                          **({"stopped": sc.stopped} if sc.stopped else {})},
                          ensure_ascii=False, indent=1))
-        return
+        return STOPPED if sc.stopped else None
     out = [f"quick: {args.question}",
            f"{len(table['searches'])} searches ({lenses}) · {client.github_calls} GitHub calls · {seconds:.0f}s · "
            f"{len(rows)} repos pass the filters (50+ stars, pushed in the last 6 months, no lures)",
@@ -433,16 +455,22 @@ def cmd_quick(args):
         out.append("rising (new, growing fast, no match in their own words; judge each by what it makes):")
         out += [row(f"h{i}.", c) for i, c in enumerate(rise[:args.rising], 1)]
     out.append(f"hidden: {low} under {limit} stars, {stale} not pushed in {HIDE_MONTHS} months, {bad} lures or farmed installs")
+    capped = sum(1 for s in table["searches"] if s.get("error") == "skipped: budget")
+    if capped:
+        out.append(f"budget: {capped} searches were not run ({args.budget} GitHub calls; --budget N raises it)")
     timed = sum(1 for s in table["searches"] if s.get("error") == "skipped: time")
     if timed:
         out.append(f"time limit: {timed} searches were not run ({args.seconds:.0f}s; --seconds N raises it, 0 removes it)")
-    if errors:
+    if sc.stopped:
+        out += _stopped_lines(sc.stopped, table["searches"])
+    elif errors:
         out.append(f"errors ({len(errors)}): " + "; ".join(errors[:3]))
     out.append("next: these are leads from word matches, not a ranking: keep the rows that do the need, add the names "
                "you know and the ones people recommend on the web, check them with github-scout look <owner/repo> ..., "
                "then search independent feedback on the 2-3 you name (references/lookup.md)"
                + (f"   (kept in {keep})" if keep else ""))
     print("\n".join(out))
+    return STOPPED if sc.stopped else None
 
 
 def cmd_pick(args):
@@ -901,7 +929,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="what you want it to be; skill, mcp, cli and library add that kind of search (repeat)")
     p.add_argument("--stage", choices=STAGES, default="idea", help="where your own work stands (default idea)")
     p.add_argument("--lenses", help=f"lens letters from {LENSES} (default {QUICK_LENSES} plus the form's)")
-    p.add_argument("--budget", type=int, default=150, help="max GitHub API calls (default 150); skills.sh, npm and the MCP registry searches do not stop at it")
+    p.add_argument("--budget", type=int, default=40, help="max GitHub API calls (default 40, about 35 searches); "
+                   "skills.sh, npm and the MCP registry searches do not stop at it")
     p.add_argument("--seconds", type=float, default=300, help="stop starting searches after this long (default 300, 0 = no limit)")
     p.add_argument("--per-query", type=int, default=30)
     p.add_argument("--top", type=int, default=20)
@@ -1016,6 +1045,9 @@ def main(argv: list[str] | None = None) -> int:
     except (StoreError, LookupError) as exc:
         print(f"github-scout: {exc}", file=sys.stderr)
         return 1
+    except RateLimited as exc:
+        print(f"github-scout: {exc}", file=sys.stderr)
+        return STOPPED
     except GitHubError as exc:
         hint = " (set GITHUB_TOKEN or run `gh auth login`)" if exc.status in (401, 403) else ""
         print(f"github-scout: GitHub {exc}{hint}", file=sys.stderr)

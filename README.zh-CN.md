@@ -138,7 +138,7 @@ scans/<项目>/<问题>/<时间戳>.json        每次检索执行的查询与�
 
 ## 成本与局限
 
-- **API 调用与 Token 开销：** 检索消耗的是 GitHub API 调用次数，而非大模型 Token。一次完整检索耗时 5 到 15 分钟，在 GitHub 免费限额之内。Agent 读取的排序汇总表约 2,000 Token，查看单个仓库详情（`look`）约 1,300 Token。
+- **API 调用与 Token 开销：** 检索消耗的是 GitHub API 调用次数，而非大模型 Token。一次完整检索耗时 10 到 20 分钟：每个 GitHub 账号每分钟最多搜索 15 次，是 GitHub 免费限额的一半；收到第一次限流回应即停止。Agent 读取的排序汇总表约 2,000 Token，查看单个仓库详情（`look`）约 1,300 Token。
 - **检索覆盖范围：** 自动扫描覆盖公开的 GitHub、npm、skills.sh、官方 MCP 目录以及通过 `scan --add` 手动添加的链接。GitLab、Codeberg 与闭源商业方案需配合 `github-scout-search` 中描述的网页搜索完成。
 - **完备性边界：** 检索未命中仅代表在已查验的数据源和查询词下没有结果，具体查验范围会完整记录在扫描日志中。
 

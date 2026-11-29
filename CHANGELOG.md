@@ -4,6 +4,23 @@
 
 Renamed from reuse-first to github-scout, and split by stage.
 
+- Searches stay at the account's share of GitHub's limit, and a rate limit stops the command (owner,
+  2026-11-29). At most 15 repository searches a minute (5 code searches), half of GitHub's limit,
+  counted for the account: GitHub sends its count with every reply (`X-RateLimit-*`) and in
+  `GET /rate_limit`, so machines and agents that share a token keep under the cap together without a
+  shared file. One machine spaces its searches 4 s apart (was 2.2 s: 27 a minute on each machine).
+  `GITHUB_SCOUT_SEARCHES_PER_MINUTE` lowers the cap, never raises it. The first 403 or 429 for a rate
+  limit stops the command with exit code 3: `scan` and `quick` keep and print what they found, log the
+  searches left as `skipped: GitHub rate limit`, and say not to make up for it with other GitHub calls.
+  Before, each search waited 60 s and retried up to three times, then the scan went on to the next
+  one. Another host's 429 fails its search once and that registry is not asked again in the run.
+  Commands that call GitHub no longer run without a token (they ran anonymously, limited by IP
+  address). `quick` defaults to 40 GitHub calls (was 150), about 35 searches.
+  Why: several machines on one token searching at nearly the limit, retrying through secondary limits,
+  and agents filling in with unpaced `gh search` is the pattern GitHub warns can get an integration
+  banned. Recall at the new `quick` defaults is not measured: the eval makes hundreds of real
+  searches; run it by hand at the new pace.
+
 - The lookup before building runs in a subagent and asks people first (owner, 2026-10-25). The main agent
   sends a short brief (need, Musts, project, form, known names) and keeps only a verdict of about fifteen lines;
   it never runs the commands or reads the steps. The subagent lists what it already knows, searches the web,
